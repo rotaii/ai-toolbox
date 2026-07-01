@@ -1,0 +1,160 @@
+"""Multi-provider LLM service — unified interface for OpenAI / Anthropic / Custom."""
+import httpx
+import time
+import json
+from typing import Optional, AsyncGenerator
+from dataclasses import dataclass
+from app.core.config import settings
+
+
+@dataclass
+class LLMResponse:
+    content: str
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int
+    model: str
+    provider: str
+    latency_ms: int
+
+
+class LLMService:
+    """Unified LLM call interface."""
+
+    # Pricing per 1M tokens (USD) — rough estimates for cost tracking
+    PRICING = {
+        "gpt-4o":       {"input": 2.50,  "output": 10.00},
+        "gpt-4o-mini":  {"input": 0.15,  "output": 0.60},
+        "gpt-4-turbo":  {"input": 10.00, "output": 30.00},
+        "gpt-3.5-turbo":{"input": 0.50,  "output": 1.50},
+        "claude-3-5-sonnet": {"input": 3.00, "output": 15.00},
+        "claude-3-haiku":    {"input": 0.25, "output": 1.25},
+    }
+
+    @staticmethod
+    def _estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+        pricing = LLMService.PRICING.get(model, {"input": 1.0, "output": 3.0})
+        return (prompt_tokens * pricing["input"] + completion_tokens * pricing["output"]) / 1_000_000
+
+    @staticmethod
+    async def call_openai(
+        prompt: str,
+        system: str = "You are a helpful assistant.",
+        model: str = "gpt-4o-mini",
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+    ) -> LLMResponse:
+        key = api_key or settings.OPENAI_API_KEY
+        url = (base_url or settings.OPENAI_BASE_URL).rstrip("/") + "/chat/completions"
+        if not key:
+            raise ValueError("OpenAI API key not configured")
+
+        headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": prompt},
+            ],
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+
+        start = time.monotonic()
+        async with httpx.AsyncClient(timeout=120) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+        latency = int((time.monotonic() - start) * 1000)
+
+        data = resp.json()
+        usage = data.get("usage", {})
+        content = data["choices"][0]["message"]["content"]
+        pt = usage.get("prompt_tokens", 0)
+        ct = usage.get("completion_tokens", 0)
+
+        return LLMResponse(
+            content=content,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            total_tokens=pt + ct,
+            model=model,
+            provider="openai",
+            latency_ms=latency,
+        )
+
+    @staticmethod
+    async def call_anthropic(
+        prompt: str,
+        system: str = "You are a helpful assistant.",
+        model: str = "claude-3-5-sonnet-20241022",
+        api_key: Optional[str] = None,
+        base_url: Optional[str] = None,
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+    ) -> LLMResponse:
+        key = api_key or settings.ANTHROPIC_API_KEY
+        url = (base_url or settings.ANTHROPIC_BASE_URL).rstrip("/") + "/v1/messages"
+        if not key:
+            raise ValueError("Anthropic API key not configured")
+
+        headers = {
+            "x-api-key": key,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "system": system,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": temperature,
+        }
+
+        start = time.monotonic()
+        async with httpx.AsyncClient(timeout=120) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+        latency = int((time.monotonic() - start) * 1000)
+
+        data = resp.json()
+        usage = data.get("usage", {})
+        content = data["content"][0]["text"]
+        pt = usage.get("input_tokens", 0)
+        ct = usage.get("output_tokens", 0)
+
+        return LLMResponse(
+            content=content,
+            prompt_tokens=pt,
+            completion_tokens=ct,
+            total_tokens=pt + ct,
+            model=model,
+            provider="anthropic",
+            latency_ms=latency,
+        )
+
+    @classmethod
+async def call(
+    cls, prompt, system="You are a helpful assistant.",
+    provider=None, model=None, api_key=None, base_url=None,
+    temperature=None, max_tokens=None,
+) -> LLMResponse:
+    prov = provider or settings.DEFAULT_PROVIDER
+    temp = temperature if temperature is not None else settings.LLM_TEMPERATURE
+    tokens = max_tokens if max_tokens is not None else settings.LLM_MAX_TOKENS
+    if prov == "anthropic":
+        return await cls.call_anthropic(
+            prompt, system, model or "claude-3-5-sonnet-20241022",
+            api_key, base_url, temp, tokens,
+        )
+    elif prov in ("openai", "custom"):
+        if prov == "custom":
+            api_key = api_key or settings.CUSTOM_API_KEY
+            base_url = base_url or settings.CUSTOM_BASE_URL
+        return await cls.call_openai(
+            prompt, system, model or settings.DEFAULT_MODEL,
+            api_key, base_url, temp, tokens,
+        )
+    else:
+        raise ValueError(f"Unknown provider: {prov}")
